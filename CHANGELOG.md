@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Answer Diameter requests that carry a missing or malformed AVP with an
+  error Result-Code ([#308](https://github.com/nickvsnetworking/pyhss/issues/308)).
+
 ## [2.0.2] - 2026-11-12
 
 ### Fixed
