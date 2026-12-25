@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- S6a Cancel-Location-Request: send the CLR-Flags AVP with only the V bit set,
+  as TS 29.272 Table 7.3.1/1 requires. It was sent with the M bit set, so an
+  MME that does not support CLR-Flags had to reject the whole request.
+
 ## [2.0.2] - 2026-11-12
 
 ### Fixed
