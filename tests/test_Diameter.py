@@ -95,6 +95,16 @@ class Diameter_Tests(unittest.TestCase):
             packet = self.diameter_inst.Request_16777217_306(**kwargs)
             bytes.fromhex(packet)
 
+    def test_C_S6a_CLR_flags_avp_has_no_m_bit(self):
+        # TS 29.272 Table 7.3.1/1: CLR-Flags must have the V bit and must not have the M bit
+        packet = self.diameter_inst.Request_16777251_317(imsi="505931111111116", DestinationRealm="localdomain")
+        packet_vars, avps = self.diameter_inst.decode_diameter_packet(packet)
+        clr_flags = [avp for avp in avps if avp["avp_code"] == 1638]
+        self.assertEqual(len(clr_flags), 1)
+        self.assertEqual(clr_flags[0]["avp_flags"], "80")
+        self.assertEqual(clr_flags[0]["vendor_id"], 10415)
+        self.assertEqual(clr_flags[0]["misc_data"], "00000002")
+
     def _decode_sh_udr(self, user_identity_avp):
         # Builds a UDR around the given User-Identity AVP and decodes it, like diameterService does
         diameter_inst = self.diameter_inst
