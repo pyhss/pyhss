@@ -154,6 +154,26 @@ class Diameter_Tests(unittest.TestCase):
         failed_avp = diameter_inst.get_avp_data(answer_avps, 279)[0]
         self.assertEqual([(a["avp_code"], a["misc_data"]) for a in failed_avp], [(700, raw_msisdn)])
 
+    def test_D_unknown_subscriber(self):
+        # Unknown subscribers are reported in Experimental-Result, not in Result-Code
+        class FakeDatabase:
+            def Get_Subscriber(self, **kwargs):
+                raise ValueError("No row was found")
+
+        diameter_inst = self.diameter_inst
+        diameter_inst.database = FakeDatabase()
+        packet_vars, avps = diameter_inst.decode_diameter_packet(self.__class__.Diameter_ULR)
+        for answer, result_code in (
+            (diameter_inst.Answer_16777251_316, 5004),  # reject_unknown_imsis_with: ROAMING_NOT_ALLOWED
+            (diameter_inst.Answer_16777291_8388622, 5001),
+        ):
+            with self.subTest(answer=answer.__name__):
+                _, answer_avps = diameter_inst.decode_diameter_packet(answer(packet_vars, avps))
+                experimental_result = diameter_inst.get_avp_data(answer_avps, 297)[0]
+                self.assertEqual([(a["avp_code"], a["misc_data"]) for a in experimental_result],
+                                 [(266, "000028af"), (298, diameter_inst.int_to_hex(result_code, 4))])
+                self.assertEqual(diameter_inst.get_avp_data(answer_avps, 268), [])
+
     def test_E_Cx_identities_with_uri_parameters(self):
         # A SIP or tel URI may carry parameters; the digits must still match the subscriber
         class FakeDatabase:
