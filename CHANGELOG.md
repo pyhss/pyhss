@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Answer S6a ULR and SLh RIR for an unknown subscriber with an
+  `Experimental-Result` instead of `Result-Code` 5030. ULR now also follows
+  `hss.roaming.inbound.reject_unknown_imsis_with`
+  ([#357](https://github.com/pyhss/pyhss/issues/357)).
+
 ## [2.0.2] - 2026-11-12
 
 ### Fixed
