@@ -38,9 +38,11 @@ class HssService:
             mcc=self.mcc,
             mnc=self.mnc,
             main_service=True,
+            hostname=self.originHost,
         )
         self.benchmarking = config.get('hss').get('enable_benchmarking', False)
         self.hostname = self.originHost
+        self.machineHostname = socket.gethostname()
         self.diameterPeerKey = config.get('hss', {}).get('diameter_peer_key', 'diameterPeers')
 
     def handleQueue(self):
@@ -86,7 +88,7 @@ class HssService:
                                                     metricValue=float(1), metricHelp='Number of Diameter Requests Recieved per Host',
                                                     metricExpiry=60,
                                                     usePrefix=True, 
-                                                    prefixHostname=self.hostname, 
+                                                    prefixHostname=self.machineHostname, 
                                                     prefixServiceName='metric')
 
                         except Exception as e:
@@ -95,6 +97,9 @@ class HssService:
 
                         try:
                             messageBinary = bytes.fromhex(buffered_diameter_message)
+                            if self.diameterLibrary.isCxAnswer(messageBinary):
+                                self.diameterLibrary.handleCxAnswer(messageBinary)
+                                continue
                             diameterOutbound = self.diameterLibrary.generateDiameterResponse(binaryData=messageBinary)
 
                             if diameterOutbound == None:
@@ -144,7 +149,7 @@ class HssService:
                                                     metricValue=float(1), metricHelp='Number of Diameter Responses Sent per Host',
                                                     metricExpiry=60,
                                                     usePrefix=True, 
-                                                    prefixHostname=self.hostname, 
+                                                    prefixHostname=self.machineHostname, 
                                                     prefixServiceName='metric')
 
                         except Exception as e:

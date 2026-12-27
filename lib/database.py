@@ -649,7 +649,11 @@ class Database:
             raise ValueError(f'Cannot convert to type: {type_str}')
 
 
-    def rollback_last_change(self, existingSession=None):
+    def _column_values(self, obj) -> dict:
+        values = {attr.key: getattr(obj, attr.key) for attr in class_mapper(obj.__class__).column_attrs}
+        return self.Sanitize_Datetime(values)
+
+    def rollback_last_change(self, existingSession=None, reverted_update: dict = None):
         if not existingSession:
             Base.metadata.create_all(self.engine)
             Session = sessionmaker(bind=self.engine)
@@ -657,6 +661,7 @@ class Database:
         else:
             session = existingSession
 
+        values_before_revert = None
         try:
             # Get the most recent operation
             last_operation = session.query(OPERATION_LOG_BASE).order_by(desc(OPERATION_LOG_BASE.timestamp)).first()
@@ -679,6 +684,10 @@ class Database:
                 if not target_item:
                     return f"Error: Could not find item with ID {last_operation.item_id} in {last_operation.table_name.upper()} table"
 
+                values_before_revert = self._column_values(target_item)
+                reverted_table_name = last_operation.table_name
+                reverted_item_id = last_operation.item_id
+
                 # Split the changes string into separate changes
                 changes = last_operation.changes.split('\r\n\r\n')
                 for change in changes:
@@ -686,7 +695,7 @@ class Database:
                     old_value_str, new_value_str = old_new_values.split(" ----> ", 1)
 
                     # Extract type and value
-                    old_type_str, old_value_repr = old_value_str[1:-1].split("] ", 1)
+                    old_type_str, old_value_repr = old_value_str[1:].split("] ", 1)
                     old_value = self.str_to_type(old_type_str, old_value_repr)
 
                     # Revert the change
@@ -745,6 +754,13 @@ class Database:
                 self.safe_close(session)
                 raise ValueError(E)
 
+            if reverted_update is not None and values_before_revert is not None:
+                reverted_update.update(
+                    table_name=reverted_table_name,
+                    item_id=reverted_item_id,
+                    previous_values=values_before_revert,
+                )
+
             return f"Rolled back operation with operation_id: {operation_id}\n" + "\n".join(rollback_messages)
 
         except Exception as E:
@@ -753,7 +769,10 @@ class Database:
             self.safe_close(session)
             raise ValueError(E)
 
-    def rollback_change_by_operation_id(self, operation_id, existingSession=None):
+    def rollback_change_by_operation_id(self, operation_id, existingSession=None, reverted_update: dict = None):
+        """
+        reverted_update is only filled when an UPDATE was successfully rolled back.
+        """
         if not existingSession:
             Base.metadata.create_all(self.engine)
             Session = sessionmaker(bind=self.engine)
@@ -761,6 +780,7 @@ class Database:
         else:
             session = existingSession
 
+        values_before_revert = None
         try:
             # Get the most recent operation
             last_operation = session.query(OPERATION_LOG_BASE).filter(OPERATION_LOG_BASE.operation_id == operation_id).order_by(desc(OPERATION_LOG_BASE.timestamp)).first()
@@ -783,6 +803,10 @@ class Database:
                 if not target_item:
                     return f"Error: Could not find item with ID {last_operation.item_id} in {last_operation.table_name.upper()} table"
 
+                values_before_revert = self._column_values(target_item)
+                reverted_table_name = last_operation.table_name
+                reverted_item_id = last_operation.item_id
+
                 # Split the changes string into separate changes
                 changes = last_operation.changes.split('\r\n\r\n')
                 for change in changes:
@@ -790,7 +814,7 @@ class Database:
                     old_value_str, new_value_str = old_new_values.split(" ----> ", 1)
 
                     # Extract type and value
-                    old_type_str, old_value_repr = old_value_str[1:-1].split("] ", 1)
+                    old_type_str, old_value_repr = old_value_str[1:].split("] ", 1)
                     old_value = self.str_to_type(old_type_str, old_value_repr)
 
                     # Revert the change
@@ -848,6 +872,13 @@ class Database:
                 self.safe_rollback(session)
                 self.safe_close(session)
                 raise ValueError(E)
+
+            if reverted_update is not None and values_before_revert is not None:
+                reverted_update.update(
+                    table_name=reverted_table_name,
+                    item_id=reverted_item_id,
+                    previous_values=values_before_revert,
+                )
 
             return f"Rolled back operation with operation_id: {operation_id}\n" + "\n".join(rollback_messages)
 

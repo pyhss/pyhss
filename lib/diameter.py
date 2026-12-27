@@ -41,6 +41,7 @@ class Diameter:
         mnc: str = "999",
         redisMessaging=None,
         main_service: bool = False,
+        hostname: str = None,
     ):
         self.OriginHost = self.string_to_hex(originHost)
         self.OriginRealm = self.string_to_hex(originRealm)
@@ -59,7 +60,9 @@ class Diameter:
         else:
             self.redisMessaging = RedisMessaging(host=self.redisHost, port=self.redisPort, useUnixSocket=self.redisUseUnixSocket, unixSocketPath=self.redisUnixSocketPath)
         
-        self.hostname = socket.gethostname()
+        #Prefix of the diameter queues; the metric and webhook consumers use the machine's hostname
+        self.hostname = hostname or socket.gethostname()
+        self.machineHostname = socket.gethostname()
 
         self.database = Database(logTool=logTool, main_service=main_service)
 
@@ -126,6 +129,7 @@ class Diameter:
         self.diameterRequestList = [
                 # Gx PCEF/PCRF
                 {"commandCode": 304, "applicationId": 16777216, "requestMethod": self.Request_16777216_304, "failureResultCode": 5012 ,"requestAcronym": "RTR", "responseAcronym": "RTA", "requestName": "Registration Termination Request", "responseName": "Registration Termination Answer"},
+                {"commandCode": 305, "applicationId": 16777216, "requestMethod": self.Request_16777216_305, "failureResultCode": 4100 ,"requestAcronym": "PPR", "responseAcronym": "PPA", "requestName": "Push Profile Request", "responseName": "Push Profile Answer"},
 
                 # Re OCS
                 {"commandCode": 258, "applicationId": 16777238, "requestMethod": self.Request_16777238_258, "failureResultCode": 5012 ,"requestAcronym": "RAR", "responseAcronym": "RAA", "requestName": "Re Auth Request", "responseName": "Re Auth Answer"},
@@ -822,7 +826,7 @@ class Diameter:
             
             for peerKey, peer in activePeers.items():
                 diameterPeer = Peer.model_validate(pydantic_core.from_json(json.dumps(peer)))
-                diameterPeerType = None
+                diameterPeerType = diameterPeer.PeerType
                 if diameterPeer.Metadata:
                     metadataJson = json.loads(diameterPeer.Metadata)
                     diameterPeerType = metadataJson.get('DiameterPeerType', 'Unknown')
@@ -1023,7 +1027,7 @@ class Diameter:
                 continue
         return response
 
-    def sendDiameterRequest(self, requestType: str, hostname: str, **kwargs) -> str:
+    def sendDiameterRequest(self, requestType: str, hostname: str, require_queue_success: bool = False, **kwargs) -> str:
         """
         Sends a given diameter request of requestType to the provided peer hostname, if the peer is connected.
         """
@@ -1059,7 +1063,10 @@ class Diameter:
                                                 DestinationPort=peerPort,
                                                 InitialReceiveTimestamp=sendTime,
                                                 OutboundHex=request)
-                self.redisMessaging.sendMessage(queue=outboundQueue, message=outboundMessage.model_dump_json(), queueExpiry=self.diameterRequestTimeout, usePrefix=True, prefixHostname=self.hostname, prefixServiceName='diameter')
+                queueResult = self.redisMessaging.sendMessage(queue=outboundQueue, message=outboundMessage.model_dump_json(), queueExpiry=self.diameterRequestTimeout, usePrefix=True, prefixHostname=self.hostname, prefixServiceName='diameter')
+                if require_queue_success and not queueResult:
+                    self.logTool.log(service='HSS', level='error', message=f"[diameter.py] [sendDiameterRequest] [{requestType}] Could not queue request for host: {hostname} on {peerIp}-{peerPort}", redisClient=self.redisMessaging)
+                    return ''
                 self.logTool.log(service='HSS', level='debug', message=f"[diameter.py] [sendDiameterRequest] [{requestType}] Queueing for host: {hostname} on {peerIp}-{peerPort}", redisClient=self.redisMessaging)
             return request
         except Exception as e:
@@ -1209,6 +1216,92 @@ class Diameter:
             self.logTool.log(service='HSS', level='error', message=f"[diameter.py] [awaitDiameterRequestAndResponse] [{requestType}] Error generating diameter outbound request: {traceback.format_exc()}", redisClient=self.redisMessaging)
             return ''
 
+    # Cx answers which are only observed, never answered. PGWs may send RTAs too.
+    observedCxAnswers = {
+        304: ('RTA', 'prom_diam_cx_registration_termination_answer', 'Cx Registration Termination Answer results'),
+        305: ('PPA', 'prom_diam_cx_push_profile_answer', 'Cx Push Profile Answer results'),
+    }
+
+    def isCxAnswer(self, binaryData) -> bool:
+        try:
+            packet_vars, _ = self.decode_diameter_packet(binaryData)
+            return (
+                packet_vars['command_code'] in self.observedCxAnswers
+                and packet_vars['ApplicationId'] == 16777216
+                and packet_vars['flags_bin'][0:1] == '0'
+            )
+        except Exception:
+            return False
+
+    def handleCxAnswer(self, binaryData) -> dict:
+        try:
+            packet_vars, avps = self.decode_diameter_packet(binaryData)
+            acronym, metric_name, metric_help = self.observedCxAnswers[packet_vars['command_code']]
+
+            def first_avp_integer(avp_code):
+                values = [value for value in self.get_avp_data(avps, avp_code) if isinstance(value, str)]
+                return int(values[0], 16) if values else None
+
+            def first_avp_text(avp_code):
+                values = [value for value in self.get_avp_data(avps, avp_code) if isinstance(value, str)]
+                return binascii.unhexlify(values[0]).decode('utf-8', errors='replace') if values else ''
+
+            session_id = first_avp_text(263)
+            result_code = first_avp_integer(268)
+            experimental_result_code = first_avp_integer(298)
+            success = result_code == 2001 or (result_code is None and experimental_result_code == 2001)
+            level = 'info' if success else 'error'
+            self.logTool.log(
+                service='HSS',
+                level=level,
+                message=(
+                    '[diameter.py] [handleCxAnswer] '
+                    f"{acronym} from {first_avp_text(264)} session={session_id} result_code={result_code} "
+                    f"experimental_result_code={experimental_result_code}"
+                ),
+                redisClient=self.redisMessaging,
+            )
+            try:
+                self.redisMessaging.sendMetric(
+                    serviceName='diameter',
+                    metricName=metric_name,
+                    metricType='counter',
+                    metricAction='inc',
+                    metricLabels={
+                        'result_code': str(result_code),
+                        'experimental_result_code': str(experimental_result_code),
+                    },
+                    metricValue=1.0,
+                    metricHelp=metric_help,
+                    metricExpiry=60,
+                    usePrefix=True,
+                    prefixHostname=self.machineHostname,
+                    prefixServiceName='metric',
+                )
+            except Exception:
+                pass
+
+            return {
+                'session_id': session_id,
+                'result_code': result_code,
+                'experimental_result_code': experimental_result_code,
+                'success': success,
+            }
+        except Exception as e:
+            self.logTool.log(
+                service='HSS',
+                level='error',
+                message=f'[diameter.py] [handleCxAnswer] Could not decode Cx answer: {traceback.format_exc()}',
+                redisClient=self.redisMessaging,
+            )
+            return {
+                'session_id': None,
+                'result_code': None,
+                'experimental_result_code': None,
+                'success': False,
+                'error': str(e),
+            }
+
     def generateDiameterResponse(self, binaryData: str) -> str:
             try:
                 packet_vars, avps = self.decode_diameter_packet(binaryData)
@@ -1233,7 +1326,7 @@ class Diameter:
                     metricValue=1.0, metricHelp='Number of Diameter Requests by Application Id',
                     metricExpiry=60,
                     usePrefix=True, 
-                    prefixHostname=self.hostname, 
+                    prefixHostname=self.machineHostname, 
                     prefixServiceName='metric')
                 
                 for diameterApplication in self.diameterResponseList:
@@ -1262,7 +1355,7 @@ class Diameter:
                                     metricValue=1.0, metricHelp='Number of Successful Diameter Responses',
                                     metricExpiry=60,
                                     usePrefix=True, 
-                                    prefixHostname=self.hostname, 
+                                    prefixHostname=self.machineHostname, 
                                     prefixServiceName='metric')
                 return response
             except Exception as e:
@@ -1275,7 +1368,7 @@ class Diameter:
                                                 metricValue=1.0, metricHelp='Number of Failed Diameter Responses',
                                                 metricExpiry=60,
                                                 usePrefix=True, 
-                                                prefixHostname=self.hostname, 
+                                                prefixHostname=self.machineHostname, 
                                                 prefixServiceName='metric')
                 return ''
 
@@ -1681,6 +1774,202 @@ class Diameter:
         self.logTool.log(service='HSS', level='debug', message="Got subscriber details: " + str(ims_subscriber_details), redisClient=self.redisMessaging)
         return ims_subscriber_details
 
+    def renderImsUserData(self, ims_subscriber_details: dict) -> str:
+        template_vars = dict(ims_subscriber_details)
+        template_vars['mnc'] = str(self.MNC).zfill(3)
+        template_vars['mcc'] = str(self.MCC).zfill(3)
+        template = self.templateEnv.get_template(template_vars['ifc_path'])
+        return template.render(iFC_vars=template_vars)
+
+    def imsProfileChanged(self, previous_details: dict, current_details: dict) -> bool:
+        if previous_details is not None and current_details is not None:
+            if previous_details.get('imsi') != current_details.get('imsi'):
+                self._pushProfileFailure(
+                    'imsi_changed',
+                    'IMSI changes require a separate procedure; skipping Cx profile update',
+                    level='warning',
+                )
+                return False
+
+        try:
+            current_xml = self.renderImsUserData(current_details)
+        except Exception:
+            self._pushProfileFailure(
+                'render_failed',
+                f"Could not render current IMS profile: {traceback.format_exc()}",
+            )
+            return False
+
+        try:
+            previous_xml = self.renderImsUserData(previous_details)
+        except Exception:
+            self._pushProfileFailure(
+                'previous_render_failed',
+                f"Could not render previous IMS profile: {traceback.format_exc()}",
+                level='warning',
+            )
+            return False
+        return current_xml != previous_xml
+
+    def getDefaultPublicIdentity(self, user_data_xml: str) -> str:
+        """
+        Returns the first non-barred Public User Identity (3GPP TS 29.228 6.5.1.1).
+        """
+        user_data = ET.fromstring(user_data_xml.encode('utf-8'))
+        for public_identity in user_data.iter('PublicIdentity'):
+            barring_indication = public_identity.findtext('BarringIndication', default='').strip().lower()
+            if barring_indication not in ('1', 'true'):
+                return public_identity.findtext('Identity', default='').strip()
+        return None
+
+    def notifyImsProfileChange(self, previous_details: dict, current_details: dict) -> bool:
+        """
+        Informs the registered S-CSCF about a changed IMS profile.
+        A PPR may not change the default Public User Identity, that takes an RTR
+        (3GPP TS 29.228 6.5.2.1).
+        """
+        if not self.imsProfileChanged(previous_details, current_details):
+            return False
+
+        try:
+            previous_identity = self.getDefaultPublicIdentity(self.renderImsUserData(previous_details))
+            current_identity = self.getDefaultPublicIdentity(self.renderImsUserData(current_details))
+        except ET.ParseError:
+            self._pushProfileFailure('invalid_xml', f"IMS profile is not valid XML: {traceback.format_exc()}")
+            return False
+
+        if previous_identity != current_identity:
+            return self.terminateImsRegistration(previous_details, previous_identity)
+        return self.pushImsProfile(current_details)
+
+    def _pushProfileFailure(self, reason: str, message: str, level: str = 'error') -> None:
+        self.logTool.log(
+            service='HSS',
+            level=level,
+            message=f"[diameter.py] [pushImsProfile] {message}",
+            redisClient=self.redisMessaging,
+        )
+        try:
+            self.redisMessaging.sendMetric(
+                serviceName='diameter',
+                metricName='prom_diam_cx_push_profile_failure',
+                metricType='counter',
+                metricAction='inc',
+                metricLabels={'reason': reason},
+                metricValue=1.0,
+                metricHelp='Cx Push Profile request failures',
+                metricExpiry=60,
+                usePrefix=True,
+                prefixHostname=self.machineHostname,
+                prefixServiceName='metric',
+            )
+        except Exception:
+            pass
+
+    def _getRegisteredScscfPeer(self, ims_subscriber_details: dict) -> str:
+        """
+        Returns the hostname of the subscriber's S-CSCF, or None if it cannot be reached.
+        """
+        required_fields = ('imsi', 'ifc_path', 'scscf', 'scscf_realm', 'scscf_peer')
+        required_values = [ims_subscriber_details.get(field) for field in required_fields]
+        if any(not value or str(value).lower() == 'none' for value in required_values):
+            self._pushProfileFailure(
+                'incomplete_subscriber',
+                'No registered S-CSCF or incomplete subscriber data; skipping profile update',
+                level='warning',
+            )
+            return None
+
+        peer_hostname = str(ims_subscriber_details['scscf_peer']).split(';', 1)[0].strip()
+        if not peer_hostname or peer_hostname.lower() == 'none':
+            self._pushProfileFailure('invalid_peer', 'Invalid S-CSCF peer; skipping profile update', level='warning')
+            return None
+
+        connected_peer = self.getPeerByHostname(hostname=peer_hostname)
+        if (
+            not connected_peer
+            or not getattr(connected_peer, 'IpAddress', None)
+            or not getattr(connected_peer, 'Port', None)
+            or getattr(connected_peer, 'Connected', True) is False
+        ):
+            self._pushProfileFailure(
+                'peer_not_connected',
+                f"S-CSCF peer {peer_hostname} is not connected; skipping profile update",
+                level='warning',
+            )
+            return None
+        return peer_hostname
+
+    def pushImsProfile(self, ims_subscriber_details: dict) -> bool:
+        try:
+            peer_hostname = self._getRegisteredScscfPeer(ims_subscriber_details)
+            if not peer_hostname:
+                return False
+
+            xmlbody = self.renderImsUserData(ims_subscriber_details)
+            ET.fromstring(xmlbody.encode('utf-8'))
+            domain = f"ims.mnc{str(self.MNC).zfill(3)}.mcc{str(self.MCC).zfill(3)}.3gppnetwork.org"
+            request = self.sendDiameterRequest(
+                requestType='PPR',
+                hostname=peer_hostname,
+                require_queue_success=True,
+                imsi=str(ims_subscriber_details['imsi']),
+                domain=domain,
+                destinationHost=peer_hostname,
+                destinationRealm=str(ims_subscriber_details['scscf_realm']),
+                userData=xmlbody,
+            )
+            if not request:
+                self._pushProfileFailure('queue_failed', f"Could not queue PPR for {peer_hostname}")
+                return False
+            return True
+        except Exception:
+            self._pushProfileFailure('exception', f"Failed to push IMS profile: {traceback.format_exc()}")
+            return False
+
+    def terminateImsRegistration(self, registered_details: dict, public_identity: str) -> bool:
+        """
+        Sends an RTR for the registration described by registered_details.
+        The stored serving S-CSCF is cleared even if the RTR cannot be sent,
+        so no later PPR can change the default identity of that registration.
+        Returns whether the RTR was queued.
+        """
+        rtr_queued = self._queueDefaultIdentityRtr(registered_details, public_identity)
+
+        if str(registered_details.get('scscf') or 'none').lower() != 'none':
+            try:
+                self.database.Update_Serving_CSCF(imsi=str(registered_details['imsi']), serving_cscf=None)
+            except Exception:
+                self._pushProfileFailure('clear_failed', f"Failed to clear serving S-CSCF: {traceback.format_exc()}")
+                return False
+        return rtr_queued
+
+    def _queueDefaultIdentityRtr(self, registered_details: dict, public_identity: str) -> bool:
+        try:
+            peer_hostname = self._getRegisteredScscfPeer(registered_details)
+            if not peer_hostname:
+                return False
+
+            domain = f"ims.mnc{str(self.MNC).zfill(3)}.mcc{str(self.MCC).zfill(3)}.3gppnetwork.org"
+            request = self.sendDiameterRequest(
+                requestType='RTR',
+                hostname=peer_hostname,
+                require_queue_success=True,
+                imsi=str(registered_details['imsi']),
+                domain=domain,
+                destinationHost=peer_hostname,
+                destinationRealm=str(registered_details['scscf_realm']),
+                publicIdentity=public_identity,
+                reasonCode=2,  # SERVER_CHANGE: the UE is asked to register again
+            )
+            if not request:
+                self._pushProfileFailure('queue_failed', f"Could not queue RTR for {peer_hostname}")
+                return False
+            return True
+        except Exception:
+            self._pushProfileFailure('exception', f"Failed to terminate IMS registration: {traceback.format_exc()}")
+            return False
+
     def clear_expired_emergency_subscribers(self) -> bool:
         """
         Clears expired emergency subscribers from the database.
@@ -1718,21 +2007,21 @@ class Diameter:
                                             metricValue=len(self.database.Get_Served_IMS_Subscribers(get_local_users_only=True)), metricHelp='Number of attached IMS Subscribers',
                                             metricExpiry=60,
                                             usePrefix=True, 
-                                            prefixHostname=self.hostname, 
+                                            prefixHostname=self.machineHostname, 
                                             prefixServiceName='metric')
             self.redisMessaging.sendMetric(serviceName='diameter', metricName='prom_mme_subs',
                                             metricType='gauge', metricAction='set', 
                                             metricValue=len(self.database.Get_Served_Subscribers(get_local_users_only=True)), metricHelp='Number of attached MME Subscribers',
                                             metricExpiry=60,
                                             usePrefix=True, 
-                                            prefixHostname=self.hostname, 
+                                            prefixHostname=self.machineHostname, 
                                             prefixServiceName='metric')
             self.redisMessaging.sendMetric(serviceName='diameter', metricName='prom_pcrf_subs',
                                             metricType='gauge', metricAction='set', 
                                             metricValue=len(self.database.Get_Served_PCRF_Subscribers(get_local_users_only=True)), metricHelp='Number of attached PCRF Subscribers',
                                             metricExpiry=60,
                                             usePrefix=True, 
-                                            prefixHostname=self.hostname, 
+                                            prefixHostname=self.machineHostname, 
                                             prefixServiceName='metric')
         except Exception as e:
             self.logTool.log(service='HSS', level='debug', message="Failed to generate Prometheus Stats for IMS Subscribers", redisClient=self.redisMessaging)
@@ -2224,7 +2513,7 @@ class Diameter:
                                 metricHelp='Diameter Authentication related Counters',
                                 metricExpiry=60,
                                 usePrefix=True, 
-                                prefixHostname=self.hostname, 
+                                prefixHostname=self.machineHostname, 
                                 prefixServiceName='metric')
 
                 #Experimental Result AVP(Response Code for Failure)
@@ -2262,7 +2551,7 @@ class Diameter:
                                             metricHelp='Diameter Authentication related Counters',
                                             metricExpiry=60,
                                             usePrefix=True, 
-                                            prefixHostname=self.hostname, 
+                                            prefixHostname=self.machineHostname, 
                                             prefixServiceName='metric')
             #Handle if the subscriber is not present in HSS return the appropriate error
             self.logTool.log(service='HSS', level='debug', message="Subscriber " + str(imsi) + " is unknown in database", redisClient=self.redisMessaging)
@@ -2347,7 +2636,7 @@ class Diameter:
                                                         metricHelp='Diameter Authentication related Counters',
                                                         metricExpiry=60,
                                                         usePrefix=True, 
-                                                        prefixHostname=self.hostname, 
+                                                        prefixHostname=self.machineHostname, 
                                                         prefixServiceName='metric')
                         auts = str(sub_avp['misc_data'])[32:]
                         rand = str(sub_avp['misc_data'])[:32]
@@ -2719,7 +3008,7 @@ class Diameter:
                                 }
                             }
                         }
-                        self.redisMessaging.sendMessage(queue=f'webhook', message=json.dumps(ocsNotificationBody), queueExpiry=120, usePrefix=True, prefixHostname=self.hostname, prefixServiceName='webhook')
+                        self.redisMessaging.sendMessage(queue=f'webhook', message=json.dumps(ocsNotificationBody), queueExpiry=120, usePrefix=True, prefixHostname=self.machineHostname, prefixServiceName='webhook')
                     except Exception as e:
                         self.logTool.log(service='HSS', level='error', message=f"[diameter.py] [Answer_16777238_272] [CCA] Failed queueing OCS notification to redis: {traceback.format_exc()}", redisClient=self.redisMessaging)
                 except Exception as E:
@@ -2865,7 +3154,7 @@ class Diameter:
                                         }
                                     }
                                 }
-                                self.redisMessaging.sendMessage(queue=f'webhook', message=json.dumps(ocsNotificationBody), queueExpiry=120, usePrefix=True, prefixHostname=self.hostname, prefixServiceName='webhook')
+                                self.redisMessaging.sendMessage(queue=f'webhook', message=json.dumps(ocsNotificationBody), queueExpiry=120, usePrefix=True, prefixHostname=self.machineHostname, prefixServiceName='webhook')
                             except Exception as e:
                                 self.logTool.log(service='HSS', level='error', message=f"[diameter.py] [Answer_16777238_272] [CCA] Failed queueing OCS notification to redis: {traceback.format_exc()}", redisClient=self.redisMessaging)
                             if 'ims' in apn:
@@ -2902,7 +3191,7 @@ class Diameter:
                                             metricHelp='Diameter Authentication related Counters',
                                             metricExpiry=60,
                                             usePrefix=True, 
-                                            prefixHostname=self.hostname, 
+                                            prefixHostname=self.machineHostname, 
                                             prefixServiceName='metric')
             avp += self.generate_avp(268, 40, self.int_to_hex(5030, 4))                                           #Result Code (DIAMETER ERROR - User Unknown)
             response = self.generate_diameter_packet("01", "40", 272, 16777238, packet_vars['hop-by-hop-identifier'], packet_vars['end-to-end-identifier'], avp)     #Generate Diameter packet
@@ -2956,7 +3245,7 @@ class Diameter:
                                             metricHelp='Diameter Authentication related Counters',
                                             metricExpiry=60,
                                             usePrefix=True, 
-                                            prefixHostname=self.hostname, 
+                                            prefixHostname=self.machineHostname, 
                                             prefixServiceName='metric')
             result_code = 5001          #IMS User Unknown
             #Experimental Result AVP
@@ -3030,14 +3319,6 @@ class Diameter:
         OriginRealm = self.get_avp_data(avps, 296)[0]                          #Get OriginRealm from AVP
         OriginRealm = binascii.unhexlify(OriginRealm).decode('utf-8')      #Format it
 
-        #Find Remote Peer we need to address CLRs through
-        try:        #Check if we have a record-route set as that's where we'll need to send the response
-            remote_peer = self.get_avp_data(avps, 282)[-1]                          #Get first record-route header
-            remote_peer = binascii.unhexlify(remote_peer).decode('utf-8')           #Format it
-        except:     #If we don't have a record-route set, we'll send the response to the OriginHost
-            remote_peer = OriginHost
-        self.logTool.log(service='HSS', level='debug', message="[diameter.py] [Answer_16777216_301] [SAR] Remote Peer is " + str(remote_peer), redisClient=self.redisMessaging)
-
         try:
             self.logTool.log(service='HSS', level='debug', message="Checking if username present", redisClient=self.redisMessaging)
             username = self.get_avp_data(avps, 601)[0]                                                     
@@ -3059,18 +3340,8 @@ class Diameter:
 
         avp += self.generate_avp(1, 40, str(binascii.hexlify(str.encode(str(imsi) + '@' + str(domain))),'ascii'))
         #Cx-User-Data (XML)
-        
-        #This loads a Jinja XML template as the default iFC
-        templateLoader = jinja2.FileSystemLoader(searchpath="../")
-        templateEnv = jinja2.Environment(loader=templateLoader)
         self.logTool.log(service='HSS', level='debug', message="Loading iFC from path " + str(ims_subscriber_details['ifc_path']), redisClient=self.redisMessaging)
-        template = templateEnv.get_template(ims_subscriber_details['ifc_path'])
-        
-        #These variables are passed to the template for use
-        ims_subscriber_details['mnc'] = self.MNC.zfill(3)
-        ims_subscriber_details['mcc'] = self.MCC.zfill(3)
-
-        xmlbody = template.render(iFC_vars=ims_subscriber_details)  # this is where to put args to the template renderer
+        xmlbody = self.renderImsUserData(ims_subscriber_details)
         avp += self.generate_vendor_avp(606, "c0", 10415, str(binascii.hexlify(str.encode(xmlbody)),'ascii'))
         
         #Charging Information
@@ -3086,8 +3357,9 @@ class Diameter:
         self.logTool.log(service='HSS', level='debug', message="Subscriber is served by S-CSCF " + str(ServingCSCF), redisClient=self.redisMessaging)
         if (Server_Assignment_Type == 1) or (Server_Assignment_Type == 2):
             self.logTool.log(service='HSS', level='debug', message="SAR is Register / Re-Register", redisClient=self.redisMessaging)
-            remote_peer = remote_peer + ";" + str(config['hss']['OriginHost'])
-            self.database.Update_Serving_CSCF(imsi, serving_cscf=ServingCSCF, scscf_realm=OriginRealm, scscf_peer=remote_peer)
+            #Store the S-CSCF's own identity, not a relay's: it is the Destination-Host of later PPRs and RTRs
+            scscf_peer = OriginHost + ";" + str(config['hss']['OriginHost'])
+            self.database.Update_Serving_CSCF(imsi, serving_cscf=ServingCSCF, scscf_realm=OriginRealm, scscf_peer=scscf_peer)
         else:
             self.logTool.log(service='HSS', level='debug', message="SAR is not Register", redisClient=self.redisMessaging)
             #Sometimes we may get a Server Assignment Request for a Deregister for a S-CSCF that no longer serves a subscriber, but that subscriber is now served by another S-CSCF
@@ -3152,7 +3424,7 @@ class Diameter:
                                             metricHelp='Diameter Authentication related Counters',
                                             metricExpiry=60,
                                             usePrefix=True, 
-                                            prefixHostname=self.hostname, 
+                                            prefixHostname=self.machineHostname, 
                                             prefixServiceName='metric')
             #Experimental Result AVP
             avp_experimental_result = ''
@@ -3203,7 +3475,7 @@ class Diameter:
                                             metricHelp='Diameter Authentication related Counters',
                                             metricExpiry=60,
                                             usePrefix=True, 
-                                            prefixHostname=self.hostname, 
+                                            prefixHostname=self.machineHostname, 
                                             prefixServiceName='metric')
             experimental_result = self.generate_avp(298, 40, self.int_to_hex(5001, 4))                                           #Result Code (DIAMETER ERROR - User Unknown)
             experimental_result = experimental_result + self.generate_vendor_avp(266, 40, 10415, "")
@@ -3237,7 +3509,7 @@ class Diameter:
                                                 metricHelp='Diameter Authentication related Counters',
                                                 metricExpiry=60,
                                                 usePrefix=True, 
-                                                prefixHostname=self.hostname, 
+                                                prefixHostname=self.machineHostname, 
                                                 prefixServiceName='metric')
             if sub_avp_612['avp_code'] == 608:
                 self.logTool.log(service='HSS', level='debug', message="Auth mechansim requested: " + str(sub_avp_612['misc_data']), redisClient=self.redisMessaging)
@@ -3493,7 +3765,7 @@ class Diameter:
                                                 metricHelp='Diameter Authentication related Counters',
                                                 metricExpiry=60,
                                                 usePrefix=True, 
-                                                prefixHostname=self.hostname, 
+                                                prefixHostname=self.machineHostname, 
                                                 prefixServiceName='metric')
             result_code = 5001
             #Experimental Result AVP
@@ -4363,7 +4635,7 @@ class Diameter:
                                     metricHelp='Diameter EIR event related Counters',
                                     metricExpiry=60,
                                     usePrefix=True, 
-                                    prefixHostname=self.hostname, 
+                                    prefixHostname=self.machineHostname, 
                                     prefixServiceName='metric')
         except Exception as e:
             self.logTool.log(service='HSS', level='error', message=traceback.format_exc(), redisClient=self.redisMessaging)
@@ -4896,7 +5168,7 @@ class Diameter:
         return response
 
     #3GPP Cx Registration Termination Request (RTR)
-    def Request_16777216_304(self, imsi, domain, destinationHost, destinationRealm):
+    def Request_16777216_304(self, imsi, domain, destinationHost, destinationRealm, publicIdentity=None, reasonCode=0):
         avp = ''                                                                                    #Initiate empty var AVP                                                                                           #Session-ID
         sessionid = str(bytes.fromhex(self.OriginHost).decode('ascii')) + ';' + self.generate_id(5) + ';1;app_cx'                           #Session state generate
         avp += self.generate_avp(263, 40, str(binascii.hexlify(str.encode(sessionid)),'ascii'))          #Session ID AVP
@@ -4906,7 +5178,7 @@ class Diameter:
         avp += self.generate_avp(296, 40, self.OriginRealm)                                                   #Origin Realm
         
         #SIP-Deregistration-Reason
-        reason_code_avp = self.generate_vendor_avp(616, "c0", 10415, "00000000")
+        reason_code_avp = self.generate_vendor_avp(616, "c0", 10415, self.int_to_hex(reasonCode, 4))
         reason_info_avp = self.generate_vendor_avp(617, "c0", 10415, self.string_to_hex("Administrative Deregistration"))
         avp += self.generate_vendor_avp(615, "c0", 10415, reason_code_avp + reason_info_avp)
         
@@ -4915,7 +5187,8 @@ class Diameter:
         
         avp += self.generate_avp(277, 40, "00000001")                                                    #Auth-Session-State (Not maintained)
         avp += self.generate_avp(1, 40, self.string_to_hex(str(imsi) + "@" + domain))                         #User-Name
-        avp += self.generate_vendor_avp(601, "c0", 10415, self.string_to_hex("sip:" + str(imsi) + "@" + domain))                      #Public-Identity
+        publicIdentity = publicIdentity or "sip:" + str(imsi) + "@" + domain
+        avp += self.generate_vendor_avp(601, "c0", 10415, self.string_to_hex(publicIdentity))                      #Public-Identity
         avp += self.generate_vendor_avp(602, "c0", 10415, self.ProductName)                         #Server-Name
         
         #* [ Route-Record ]
@@ -4924,6 +5197,28 @@ class Diameter:
         response = self.generate_diameter_packet("01", "c0", 304, 16777216, self.generate_id(4), self.generate_id(4), avp)     #Generate Diameter packet
 
         return response
+
+    #3GPP Cx Push Profile Request (PPR)
+    def Request_16777216_305(self, imsi, domain, destinationHost, destinationRealm, userData):
+        avp = ''
+        sessionid = str(bytes.fromhex(self.OriginHost).decode('ascii')) + ';' + self.generate_id(5) + ';1;app_cx'
+        avp += self.generate_avp(263, 40, self.string_to_hex(sessionid))
+
+        vendor_specific_application_id = self.generate_avp(266, 40, self.int_to_hex(10415, 4))
+        vendor_specific_application_id += self.generate_avp(258, 40, self.int_to_hex(16777216, 4))
+        avp += self.generate_avp(260, 40, vendor_specific_application_id)
+
+        avp += self.generate_avp(277, 40, '00000001')
+        avp += self.generate_avp(264, 40, self.OriginHost)
+        avp += self.generate_avp(296, 40, self.OriginRealm)
+        avp += self.generate_avp(293, 40, self.string_to_hex(destinationHost))
+        avp += self.generate_avp(283, 40, self.string_to_hex(destinationRealm))
+        avp += self.generate_avp(1, 40, self.string_to_hex(f'{imsi}@{domain}'))
+        avp += self.generate_vendor_avp(606, 'c0', 10415, self.string_to_hex(userData))
+
+        return self.generate_diameter_packet(
+            '01', 'c0', 305, 16777216, self.generate_id(4), self.generate_id(4), avp
+        )
 
     #3GPP Sh User-Data Request (UDR)
     def Request_16777217_306(self, **kwargs):

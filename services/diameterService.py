@@ -57,6 +57,7 @@ class DiameterService:
         self.diameterResponses = 0
         self.workerPoolSize = int(config.get('hss', {}).get('diameter_service_workers', 10))
         self.hostname = self.originHost
+        self.machineHostname = socket.gethostname()
         self.useExternalSocketService = config.get('hss', {}).get('use_external_socket_service', False)
         self.diameterPeerKey = config.get('hss', {}).get('diameter_peer_key', 'diameterPeers')
     
@@ -198,7 +199,7 @@ class DiameterService:
                                     metricValue=1.0, metricHelp='Connection state of diameter peers',
                                     metricExpiry=60,
                                     usePrefix=True,
-                                    prefixHostname=self.hostname, 
+                                    prefixHostname=self.machineHostname, 
                                     prefixServiceName='metric'))
                         else:
                             await(self.redisPeerLogMessaging.sendMetric(serviceName='diameter', metricName='prom_diam_connected_state',
@@ -207,7 +208,7 @@ class DiameterService:
                                     metricValue=0.0, metricHelp='Connection state of diameter peers',
                                     metricExpiry=60,
                                     usePrefix=True,
-                                    prefixHostname=self.hostname, 
+                                    prefixHostname=self.machineHostname, 
                                     prefixServiceName='metric'))
         except Exception as e:
             await(self.logTool.logAsync(service='Diameter', level='info', message=f"[Diameter] [logActivePeers] Exception: {traceback.format_exc()}"))
@@ -231,7 +232,7 @@ class DiameterService:
                                             metricHelp='Number of Diameter Requests Received',
                                             metricExpiry=60,
                                             usePrefix=True, 
-                                            prefixHostname=self.hostname,
+                                            prefixHostname=self.machineHostname,
                                             prefixServiceName='metric'))
             await(self.redisMetricMessaging.sendMetric(serviceName='diameter', metricName='prom_diam_response_count',
                                             metricType='gauge', metricAction='inc',
@@ -239,7 +240,7 @@ class DiameterService:
                                             metricValue=float(self.diameterResponses), metricHelp='Number of Diameter Responses Sent',
                                             metricExpiry=60, 
                                             usePrefix=True,
-                                            prefixHostname=self.hostname, 
+                                            prefixHostname=self.machineHostname, 
                                             prefixServiceName='metric'))
             self.diameterRequests = 0
             self.diameterResponses = 0

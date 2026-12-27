@@ -57,7 +57,8 @@ diameterClient = Diameter(
                     originRealm=originRealm, 
                     mnc=mnc,
                     mcc=mcc,
-                    productName='PyHSS-client-API'
+                    productName='PyHSS-client-API',
+                    hostname=originHost,
                 )
 
 databaseClient = database.Database(logTool=logTool, redisMessaging=redisMessaging)
@@ -295,6 +296,33 @@ def auth_before_request():
         if 'Provisioning-Key' not in request.headers or request.headers['Provisioning-Key'] != config['hss']['provisioning_key']:
             return {'Result': 'Unauthorized - Provisioning-Key Invalid'}, 401
     return None
+
+def notify_ims_profile_change(previous_data, current_data):
+    """Never raises: the database change has already been committed."""
+    try:
+        diameterClient.notifyImsProfileChange(previous_data, current_data)
+    except Exception:
+        logTool.log(
+            service='API',
+            level='error',
+            message=f"[API] [ims_subscriber] Could not send updated IMS profile: {traceback.format_exc()}",
+            redisClient=redisMessaging,
+        )
+
+def notify_rolled_back_ims_subscriber(reverted_update):
+    if reverted_update.get('table_name') != IMS_SUBSCRIBER.__tablename__:
+        return
+    try:
+        current_data = databaseClient.GetObj(IMS_SUBSCRIBER, reverted_update['item_id'])
+    except Exception:
+        logTool.log(
+            service='API',
+            level='error',
+            message=f"[API] [rollback] Could not read IMS subscriber; skipping profile comparison: {traceback.format_exc()}",
+            redisClient=redisMessaging,
+        )
+        return
+    notify_ims_profile_change(reverted_update['previous_values'], current_data)
 
 def handle_exception(e):
 
@@ -754,7 +782,21 @@ class PyHSS_IMS_SUBSCRIBER_Get(Resource):
                 json_data['msisdn_list'] = json_data['msisdn_list'].replace('+', '')
             args = parser.parse_args()
             operation_id = args.get('operation_id', None)
+            try:
+                previous_data = databaseClient.GetObj(IMS_SUBSCRIBER, ims_subscriber_id)
+            except Exception:
+                previous_data = None
+                logTool.log(
+                    service='API',
+                    level='warning',
+                    message=f"[API] [ims_subscriber] Could not read previous IMS subscriber; skipping profile comparison: {traceback.format_exc()}",
+                    redisClient=redisMessaging,
+                )
+
             data = databaseClient.UpdateObj(IMS_SUBSCRIBER, json_data, ims_subscriber_id, False, operation_id)
+
+            if previous_data is not None:
+                notify_ims_profile_change(previous_data, data)
 
             return data, 200
         except Exception as E:
@@ -1483,7 +1525,9 @@ class PyHSS_OAM_Rollback_Last(Resource):
     def get(self):
         '''Undo the last Insert/Update/Delete operation'''
         try:
-            RollbackResponse = databaseClient.rollback_last_change()
+            reverted_update = {}
+            RollbackResponse = databaseClient.rollback_last_change(reverted_update=reverted_update)
+            notify_rolled_back_ims_subscriber(reverted_update)
             return RollbackResponse, 200
         except Exception as E:
             print(E)
@@ -1495,7 +1539,9 @@ class PyHSS_OAM_Rollback_Last_Table(Resource):
     def get(self, operation_id):
         '''Undo the last Insert/Update/Delete operation for a given operation id'''
         try:
-            RollbackResponse = databaseClient.rollback_change_by_operation_id(operation_id)
+            reverted_update = {}
+            RollbackResponse = databaseClient.rollback_change_by_operation_id(operation_id, reverted_update=reverted_update)
+            notify_rolled_back_ims_subscriber(reverted_update)
             return RollbackResponse, 200
         except Exception as E:
             print(E)
