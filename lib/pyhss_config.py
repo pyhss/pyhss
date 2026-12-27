@@ -62,6 +62,22 @@ def validate_config():
     if not (isinstance(sqn_increment, int) and not isinstance(sqn_increment, bool) and sqn_increment > 0):
         print(f"ERROR: invalid hss config: sqn_increment must be a positive integer, not '{sqn_increment}'")
         sys.exit(1)
+
+    ims_alias_plmns = (config.get("hss") or {}).get("ims_alias_plmns", [])
+    if not isinstance(ims_alias_plmns, list):
+        print("ERROR: invalid hss config: ims_alias_plmns must be a list")
+        sys.exit(1)
+    for plmn in ims_alias_plmns:
+        if not isinstance(plmn, dict):
+            print(f"ERROR: invalid hss config: ims_alias_plmns entry {plmn!r} must be a mapping")
+            sys.exit(1)
+        mcc = str(plmn.get("mcc", ""))
+        mnc = str(plmn.get("mnc", ""))
+        if not re.fullmatch(r"[0-9]{3}", mcc) or not re.fullmatch(r"[0-9]{2,3}", mnc):
+            print(
+                f"ERROR: invalid hss config: ims_alias_plmns entry {plmn!r} needs a 3 digit mcc and a 2 or 3 digit mnc"
+            )
+            sys.exit(1)
     validate_udr_config(config.get("udr") or {})
 
 

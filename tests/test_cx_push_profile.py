@@ -25,6 +25,7 @@ def make_diameter():
     diameter.MCC = "001"
     diameter.hostname = "hss01"
     diameter.machineHostname = "machine01"
+    diameter.imsAliasPlmns = []
     diameter.diameterRequestTimeout = 3
     diameter.diameterPeerKey = "diameterPeers"
     diameter.useDraFallback = False
@@ -104,6 +105,66 @@ def test_ppr_contains_cx_header_mandatory_avps_and_current_user_data():
     assert "01000000" in diameter.get_avp_data(avps, 258)
     user_data_avp = next(avp for avp in avps if avp["avp_code"] == 606)
     assert user_data_avp["vendor_id"] == 10415
+
+
+def test_alias_domains_follow_the_imsi_plmn():
+    diameter = make_diameter()
+    diameter.imsAliasPlmns = [
+        {"mcc": "262", "mnc": "042"},
+        {"mcc": "999", "mnc": "042"},
+    ]
+
+    assert diameter.getAliasDomains("262423403000001") == ["ims.mnc042.mcc262.3gppnetwork.org"]
+    assert diameter.getAliasDomains("999423403000001") == ["ims.mnc042.mcc999.3gppnetwork.org"]
+    assert diameter.getAliasDomains("262433403000001") == []
+
+
+def test_alias_domain_accepts_two_or_three_digit_mnc():
+    diameter = make_diameter()
+    diameter.imsAliasPlmns = [{"mcc": "262", "mnc": "42"}]
+
+    assert diameter.getAliasDomains("262423403000001") == ["ims.mnc042.mcc262.3gppnetwork.org"]
+    assert diameter.getAliasDomains("262042403000001") == ["ims.mnc042.mcc262.3gppnetwork.org"]
+
+
+def test_alias_domain_skips_the_home_domain():
+    diameter = make_diameter()
+    diameter.imsAliasPlmns = [{"mcc": "001", "mnc": "01"}]
+
+    assert diameter.getAliasDomains("001011234567890") == []
+
+
+def test_render_ims_user_data_exposes_alias_domains():
+    diameter = make_diameter()
+    diameter.imsAliasPlmns = [{"mcc": "262", "mnc": "042"}]
+    diameter.templateEnv = jinja2.Environment(
+        loader=jinja2.DictLoader({"profile.xml": "{{ iFC_vars['alias_domains'] | join(',') }}"})
+    )
+
+    assert diameter.renderImsUserData(subscriber()) == "ims.mnc042.mcc262.3gppnetwork.org"
+
+
+def test_default_ifc_renders_alias_imsi_public_identity():
+    diameter = make_diameter()
+    diameter.imsAliasPlmns = [{"mcc": "262", "mnc": "042"}]
+    diameter.templateEnv = jinja2.Environment(loader=jinja2.FileSystemLoader("."))
+
+    user_data = diameter.renderImsUserData(subscriber(ifc_path="default_ifc.xml"))
+
+    assert "<Identity>sip:262423403000001@ims.mnc042.mcc262.3gppnetwork.org</Identity>" in user_data
+    assert "<Identity>sip:262423403000001@ims.mnc001.mcc001.3gppnetwork.org</Identity>" in user_data
+
+
+def test_default_ifc_omits_alias_identity_for_other_plmns():
+    diameter = make_diameter()
+    diameter.imsAliasPlmns = [{"mcc": "262", "mnc": "042"}]
+    diameter.templateEnv = jinja2.Environment(loader=jinja2.FileSystemLoader("."))
+
+    user_data = diameter.renderImsUserData(
+        subscriber(ifc_path="default_ifc.xml", imsi="999423403000001")
+    )
+
+    assert "ims.mnc042.mcc262.3gppnetwork.org" not in user_data
 
 
 def test_profile_comparison_ignores_runtime_fields_but_detects_profile_changes():

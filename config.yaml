@@ -31,6 +31,12 @@ hss:
   #Your Home Mobile Network Code (Used for PLMN calcluation)
   MNC: "01"
 
+  #Additional PLMNs whose IMS domain subscribers may use, e.g. SIMs from an
+  #old PLMN. Each entry carries a 3 digit mcc and a 2 or 3 digit mnc. For a
+  #subscriber whose IMSI starts with the PLMN, templates receive the domain in
+  #iFC_vars['alias_domains'] to add sip:<imsi>@<domain> as a public identity.
+  ims_alias_plmns: []
+
   #The maximum time to wait, in seconds, before disconnecting a client when no data is received.
   client_socket_timeout: 300
 

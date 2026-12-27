@@ -27,6 +27,14 @@
                 <IdentityType>0</IdentityType>
             </Extension>
         </PublicIdentity>
+{% for alias_domain in iFC_vars['alias_domains'] %}
+        <PublicIdentity>
+            <Identity>sip:{{ iFC_vars['imsi'] }}@{{ alias_domain }}</Identity>
+            <Extension>
+                <IdentityType>0</IdentityType>
+            </Extension>
+        </PublicIdentity>
+{% endfor %}
 
 
         <!-- Copy SIP REGISTER towards Application Server -->

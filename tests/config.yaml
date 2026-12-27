@@ -10,6 +10,7 @@ hss:
   site_name: ""
   MCC: "001"
   MNC: "01"
+  ims_alias_plmns: []
   client_socket_timeout: 300
   diameter_request_timeout: 3
   send_dwr: False

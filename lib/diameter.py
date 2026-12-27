@@ -78,6 +78,7 @@ class Diameter:
         self.sendDsrOnMmeChange = config.get('hss', {}).get('send_dsr_on_mme_change', False)
         self.dsrExternalIdentifier = config.get('hss', {}).get('dsr_external_identifier', "subscriber")
         self.ignorePurgeUeRequest = config.get('hss', {}).get('ignore_purge_ue_request', False)
+        self.imsAliasPlmns = config.get('hss', {}).get('ims_alias_plmns') or []
 
         self.templateLoader = jinja2.FileSystemLoader(searchpath="../")
         self.templateEnv = jinja2.Environment(loader=self.templateLoader)
@@ -1774,10 +1775,37 @@ class Diameter:
         self.logTool.log(service='HSS', level='debug', message="Got subscriber details: " + str(ims_subscriber_details), redisClient=self.redisMessaging)
         return ims_subscriber_details
 
+    def imsDomain(self, mcc, mnc) -> str:
+        return f"ims.mnc{str(mnc).zfill(3)}.mcc{str(mcc).zfill(3)}.3gppnetwork.org"
+
+    def getAliasDomains(self, imsi) -> list:
+        """
+        Returns the configured alias PLMN domains whose MCC/MNC prefix the IMSI.
+        """
+        if not imsi:
+            return []
+        imsi = str(imsi)
+        home_domain = self.imsDomain(self.MCC, self.MNC)
+        domains = []
+        for plmn in self.imsAliasPlmns:
+            mcc = str(plmn['mcc']).zfill(3)
+            mnc = str(plmn['mnc']).zfill(3)
+            # A two digit MNC is zero padded in the domain and unpadded in the IMSI
+            prefixes = {mcc + mnc}
+            if mnc.startswith('0'):
+                prefixes.add(mcc + mnc[1:])
+            if not imsi.startswith(tuple(prefixes)):
+                continue
+            domain = self.imsDomain(mcc, mnc)
+            if domain != home_domain and domain not in domains:
+                domains.append(domain)
+        return domains
+
     def renderImsUserData(self, ims_subscriber_details: dict) -> str:
         template_vars = dict(ims_subscriber_details)
         template_vars['mnc'] = str(self.MNC).zfill(3)
         template_vars['mcc'] = str(self.MCC).zfill(3)
+        template_vars['alias_domains'] = self.getAliasDomains(template_vars.get('imsi'))
         template = self.templateEnv.get_template(template_vars['ifc_path'])
         return template.render(iFC_vars=template_vars)
 

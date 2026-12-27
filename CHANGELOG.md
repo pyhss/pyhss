@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- IMS: `hss.ims_alias_plmns` lists additional PLMNs whose IMS domain
+  subscribers from those PLMNs may use. For a subscriber whose IMSI starts
+  with an alias PLMN, templates get its domain in `iFC_vars['alias_domains']`;
+  `default_ifc.xml` adds `sip:<imsi>@<domain>` as a public identity, so
+  REGISTERs from a SIM of that PLMN find the IMPU in the S-CSCF.
 - 5G UDR: the new `pyhss_udr` service serves Nudr_DataRepository (3GPP TS 29.504) over HTTP/2
   cleartext and registers at the NRF, so PyHSS can be the subscriber database of e.g.
   Open5GS in 5G SA. 4G and 5G share the subscribers and the SQN. See

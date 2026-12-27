@@ -53,6 +53,31 @@ class ConfigValidationTest(TestCase):
         with self.assertRaises(SystemExit):
             validate_config()
 
+    def test_ims_alias_plmns_config(self):
+        """Alias PLMNs carry a 3 digit MCC and a 2 or 3 digit MNC."""
+        import pyhss_config
+        pyhss_config.config = {
+            'hss': {
+                'ims_alias_plmns': [
+                    {'mcc': '262', 'mnc': '042'},
+                    {'mcc': '999', 'mnc': '42'},
+                ]
+            }
+        }
+        validate_config()
+        for invalid in (
+            {'ims_alias_plmns': 'not-a-list'},
+            {'ims_alias_plmns': [{'mcc': '26', 'mnc': '042'}]},
+            {'ims_alias_plmns': [{'mcc': '262', 'mnc': '4'}]},
+            {'ims_alias_plmns': [{'mcc': '262', 'mnc': '0420'}]},
+            {'ims_alias_plmns': [{'mcc': '262'}]},
+            {'ims_alias_plmns': ['262042']},
+        ):
+            with self.subTest(config=invalid):
+                pyhss_config.config = {'hss': invalid}
+                with self.assertRaises(SystemExit):
+                    validate_config()
+
     def test_udr_config(self):
         """The udr section is validated if present."""
         import pyhss_config
