@@ -157,9 +157,12 @@ class ULRController(GsupController):
                 cause = get_unknown_subscriber_2g_reject_cause()
                 raise ULRError(f"Received ULR for unknown subscriber {imsi}; rejecting with cause {cause.value}", cause) from e
 
-            for rat_type_to_check in rat_types_to_check:
-                if not self.__rat_restriction_checker.is_rat_allowed(subscriber['attributes'], rat_type_to_check):
-                    raise ULRError(f"RAT {rat_type_to_check.value} not allowed for subscriber {imsi}", GMMCause.NO_SUIT_CELL_IN_LA)
+            if not any(
+                self.__rat_restriction_checker.is_rat_allowed(subscriber['attributes'], rat_type_to_check)
+                for rat_type_to_check in rat_types_to_check
+            ):
+                rat_names = ", ".join(rat.value for rat in rat_types_to_check)
+                raise ULRError(f"RAT {rat_names} not allowed for subscriber {imsi}", GMMCause.NO_SUIT_CELL_IN_LA)
 
             transaction = ULRTransaction(peer, message, self._send_gsup_response, self.__update_subscriber, subscriber_info)
             self.__ulr_transactions[(peer.name, imsi)] = transaction
