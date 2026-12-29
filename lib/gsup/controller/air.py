@@ -8,6 +8,7 @@ import traceback
 from osmocom.gsup.message import GsupMessage, MsgType
 
 from database import Database
+from S6a_crypt import ResyncMacError
 from gsup.controller.abstract_controller import GsupController
 from gsup.protocol.gsup_msg import GsupMessageUtil, GsupMessageBuilder, GMMCause
 from gsup.protocol.ipa_peer import IPAPeer
@@ -66,6 +67,16 @@ class AIRController(GsupController):
             response_msg = response_msg.build()
 
             await self._send_gsup_response(peer, response_msg)
+        except ResyncMacError as e:
+            await self._logger.logAsync(service='GSUP', level='WARN',
+                                        message=f"Rejecting SQN resync for {imsi}: {e}")
+            await self._send_gsup_response(
+                peer,
+                GsupMessageBuilder().with_msg_type(MsgType.SEND_AUTH_INFO_ERROR)
+                .with_ie('imsi', imsi)
+                .with_ie('cause', GMMCause.MAC_FAIL.value)
+                .build(),
+            )
         except InvalidIMSI as e:
             await self._logger.logAsync(service='GSUP', level='WARN', message=f"Invalid IMSI: {imsi}")
             await self._send_gsup_response(

@@ -230,7 +230,7 @@ class Milenage(BaseLTEAuthAlgo):
         """
         ak = self.f5_star(key, rand, opc)
         sqn_bytes = bytearray.fromhex('{:012x}'.format(sqn))
-        _, mac_s = self.f1(key, sqn_bytes, rand, opc, self.amf)
+        _, mac_s = self.f1(key, sqn_bytes, rand, opc, b'\x00\x00')
         return xor(sqn_bytes, ak) + mac_s
 
     def generate_resync(self, auts, key, opc, rand):
@@ -253,7 +253,7 @@ class Milenage(BaseLTEAuthAlgo):
         #print("AK is: " + str(type(ak)) + " and has length of " + str(len(ak)))
         sqn_ms = xor(auts[:6], ak)
         sqn_ms_int = int.from_bytes(sqn_ms, byteorder='big')
-        _, mac_s = self.f1(key, sqn_ms, rand, opc, self.amf)
+        _, mac_s = self.f1(key, sqn_ms, rand, opc, b'\x00\x00')
         return sqn_ms_int, mac_s
 
     @classmethod

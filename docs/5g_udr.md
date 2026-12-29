@@ -81,8 +81,9 @@ slot. To keep every vector in the same slot, all paths step the SQN by **`hss.sq
   2. After authentication, its PUT to `authentication-status` adds `hss.sqn_increment`. Open5GS'
      UDR does the same, and its UDM relies on it.
 - **Resync** (AUTS):
-  - **4G/IMS/GSUP:** PyHSS takes SQN_MS from the AUTS and stores `max(stored, SQN_MS) +
-    hss.sqn_increment`.
+  - **4G/IMS/GSUP:** PyHSS verifies MAC-S of the AUTS (with AMF* `0000`), takes SQN_MS from it
+    and stores `SQN_MS + hss.sqn_increment`, even if that is below the stored SQN. A resync with
+    an invalid MAC-S is rejected without changing the SQN.
   - **5G:** the UDM verifies the AUTS and PATCHes `/sequenceNumber/sqn` (Open5GS sends
     SQN_MS + 33). PyHSS stores the new value + `hss.sqn_increment`.
     - With `udr.sqn_patch_policy: max` (the default), the SQN never moves backwards. A 5G resync

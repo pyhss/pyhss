@@ -6,11 +6,16 @@ from comp128.comp128v1 import Comp128v1
 from comp128.comp128v23 import Comp128v23
 from milenage import Milenage
 import binascii
+import hmac
 import logging
 import os
 import sys
 
 CryptoLogger = logging.getLogger('CryptoLogger')
+
+
+class ResyncMacError(Exception):
+    pass
 
 CryptoLogger.info("Initialised CryptoLogger Logger")
 
@@ -199,6 +204,10 @@ def generate_resync_s6a(key, op_c, amf, auts, rand):
     auts = auts.encode('utf-8')
     CryptoLogger.debug("\tInput AUTS: " + str(auts))
     auts = binascii.unhexlify(auts)
+    if len(auts) != 14:
+        raise ResyncMacError(f"Invalid AUTS length: {len(auts)} bytes")
+    if len(rand) != 16:
+        raise ResyncMacError(f"Invalid RAND length: {len(rand)} bytes")
 
     amf = str(amf)
     amf = amf.encode('utf-8')
@@ -208,6 +217,9 @@ def generate_resync_s6a(key, op_c, amf, auts, rand):
     #Generate Resync
     crypto_obj = Milenage(amf)
     sqn_ms_int, mac_s = crypto_obj.generate_resync(auts, key, op_c, rand)
+    expected_mac_s = auts[6:14]
+    if not hmac.compare_digest(mac_s, expected_mac_s):
+        raise ResyncMacError("AUTS MAC-S verification failed")
     CryptoLogger.debug("SQN should be: " + str(sqn_ms_int))
     CryptoLogger.debug("Successfully generated resync")
     CryptoLogger.debug("Generated  sqn_ms_int: " + str(sqn_ms_int))

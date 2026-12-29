@@ -11,6 +11,7 @@ import random
 import ipaddress
 import jinja2
 from database import Database, ROAMING_NETWORK, ROAMING_RULE, EMERGENCY_SUBSCRIBER, IMS_SUBSCRIBER
+from S6a_crypt import ResyncMacError
 from messaging import RedisMessaging
 from redis import Redis
 import datetime
@@ -2670,7 +2671,11 @@ class Diameter:
                         rand = str(sub_avp['misc_data'])[:32]
                         rand = binascii.unhexlify(rand)
                         #Calculate correct SQN
-                        self.database.Get_Vectors_AuC(subscriber_details['auc_id'], "sqn_resync", auts=auts, rand=rand)
+                        try:
+                            self.database.Get_Vectors_AuC(subscriber_details['auc_id'], "sqn_resync", auts=auts, rand=rand)
+                        except ResyncMacError as e:
+                            self.logTool.log(service='HSS', level='warning', message=f"[diameter.py] [Answer_16777251_318] [AIA] Rejecting SQN resync for {imsi}: {e}", redisClient=self.redisMessaging)
+                            return self.Respond_ResultCode(packet_vars, avps, 4001)
 
                     #Get number of requested vectors
                     if sub_avp['avp_code'] == 1410:
@@ -3524,7 +3529,11 @@ class Diameter:
                 auts = str(sub_avp_612['misc_data'])[32:]
                 rand = str(sub_avp_612['misc_data'])[:32]
                 rand = binascii.unhexlify(rand)
-                self.database.Get_Vectors_AuC(subscriber_details['auc_id'], "sqn_resync", auts=auts, rand=rand)
+                try:
+                    self.database.Get_Vectors_AuC(subscriber_details['auc_id'], "sqn_resync", auts=auts, rand=rand)
+                except ResyncMacError as e:
+                    self.logTool.log(service='HSS', level='warning', message=f"[diameter.py] [Answer_16777216_303] [MAA] Rejecting SQN resync for {imsi}: {e}", redisClient=self.redisMessaging)
+                    return self.Respond_ResultCode(packet_vars, avps, 4001)
                 self.logTool.log(service='HSS', level='debug', message="Resynced SQN in DB", redisClient=self.redisMessaging)
                 self.redisMessaging.sendMetric(serviceName='diameter', metricName='prom_diam_auth_event_count',
                                                 metricType='counter', metricAction='inc', 
