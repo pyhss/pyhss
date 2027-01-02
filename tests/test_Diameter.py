@@ -154,6 +154,22 @@ class Diameter_Tests(unittest.TestCase):
         failed_avp = diameter_inst.get_avp_data(answer_avps, 279)[0]
         self.assertEqual([(a["avp_code"], a["misc_data"]) for a in failed_avp], [(700, raw_msisdn)])
 
+    def test_D_requests_are_answered_whatever_their_proxiable_and_retransmit_flags(self):
+        # RFC 6733 section 3: a request with the P bit cleared must be processed locally, and a request that is
+        # sent again after a failover has the T bit set
+        for request, command_code, flags in (
+            (self.Diameter_AIR, 318, ("c0", "80", "d0", "90")),
+            (self.Diameter_ULR, 316, ("c0", "80", "d0", "90")),
+            (self.Diameter_DWR, 280, ("80", "90")),
+        ):
+            for flag in flags:
+                with self.subTest(command_code=command_code, flags=flag):
+                    answer = self.diameter_inst.generateDiameterResponse(
+                        request[:4] + bytes.fromhex(flag) + request[5:])
+                    self.assertTrue(answer, "no answer")
+                    answer_vars, _ = self.diameter_inst.decode_diameter_packet(answer)
+                    self.assertEqual(answer_vars["command_code"], command_code)
+
     def test_E_Cx_identities_with_uri_parameters(self):
         # A SIP or tel URI may carry parameters; the digits must still match the subscriber
         class FakeDatabase:
