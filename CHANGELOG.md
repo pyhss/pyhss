@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Answer Authentication-Information-Requests without the P bit, and
+  AIR, CER, DWR and DPR that are sent again with the T bit
+  ([#356](https://github.com/pyhss/pyhss/issues/356)).
+
 ## [2.0.2] - 2026-11-12
 
 ### Fixed
